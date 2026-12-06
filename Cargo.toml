@@ -5,11 +5,12 @@ members = [
     "crates/airplay-core",  # paquete renombrado a `cap-core` (Conexión AirPlay)
     "crates/audio-capture",
     "crates/audio-encode",
+    "crates/airsend-engine",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Pablo Díaz Ruipérez <diazruiperezpablo@gmail.com>"]

@@ -53,7 +53,7 @@ fn set_realtime_priority() {
     }
 }
 
-/// Keep the current thread in the "Pro Audio" MMCSS task class for as long as
+/// Keep the current thread in the "Audio" MMCSS task class for as long as
 /// the returned guard is alive.
 #[cfg(windows)]
 struct MmcssGuard(*mut std::ffi::c_void);
@@ -81,7 +81,7 @@ fn set_realtime_priority() -> Option<MmcssGuard> {
     type HANDLE = *mut c_void;
     #[allow(non_camel_case_types)]
     type BOOL = i32;
-    const AVRT_PRIORITY_CRITICAL: i32 = 2;
+    const AVRT_PRIORITY_HIGH: i32 = 1;
 
     #[link(name = "avrt")]
     extern "system" {
@@ -91,19 +91,19 @@ fn set_realtime_priority() -> Option<MmcssGuard> {
     }
 
     unsafe {
-        let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let task: Vec<u16> = "Audio\0".encode_utf16().collect();
         let mut task_index: u32 = 0;
         let handle = AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index as *mut _);
         if handle.is_null() {
-            tracing::warn!("Windows: AvSetMmThreadCharacteristicsW(\"Pro Audio\") returned NULL");
+            tracing::warn!("Windows: MMCSS Audio registration failed");
             None
-        } else if AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL) == 0 {
-            tracing::warn!("Windows: AvSetMmThreadPriority(CRITICAL) failed");
+        } else if AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) == 0 {
+            tracing::warn!("Windows: MMCSS Audio high priority failed");
             let _ = AvRevertMmThreadCharacteristics(handle);
             None
         } else {
             tracing::info!(
-                "Windows: MMCSS \"Pro Audio\" task associated at CRITICAL priority (task_index={task_index})"
+                "Windows: MMCSS Audio registered at high priority (task_index={task_index})"
             );
             Some(MmcssGuard(handle))
         }
@@ -226,6 +226,8 @@ fn sender_thread_main(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let _priority_guard = set_realtime_priority();
+    #[cfg(windows)]
+    metrics.sender_mmcss.store(if _priority_guard.is_some() { 1 } else { 2 }, Ordering::Relaxed);
     #[cfg(not(test))]
     disable_wifi_power_save();
 
@@ -623,11 +625,13 @@ impl AudioStreamer {
     /// responses are per-device (encrypted with the correct device key).
     pub async fn handle_retransmit_for_target(&self, index: usize, request: &crate::rtp::RetransmitRequest) -> airplay_core::error::Result<u16> {
         let inner = self.inner.lock().await;
-        if let Some(sender) = inner.rtp_senders.get(index) {
-            sender.handle_retransmit(request)
-        } else {
-            Ok(0)
-        }
+        let result = inner.rtp_senders.get(index).map_or(Ok(0), |sender| sender.handle_retransmit(request));
+        let requested = u64::from(request.count);
+        let sent = u64::from(result.as_ref().copied().unwrap_or(0));
+        inner.metrics.retransmit_requested.fetch_add(requested, Ordering::Relaxed);
+        inner.metrics.retransmit_sent.fetch_add(sent, Ordering::Relaxed);
+        inner.metrics.retransmit_missed.fetch_add(requested.saturating_sub(sent), Ordering::Relaxed);
+        result
     }
 
     /// Get the total number of audio packets sent.
@@ -1127,6 +1131,9 @@ async fn run_streamer(
             if let Some(rx) = guard.timing_rx.as_mut() {
                 if rx.has_changed().unwrap_or(false) {
                     let latest = *rx.borrow_and_update();
+                    if guard.use_ptp_sync {
+                        guard.metrics.observe_ptp_update(latest.offset_ns);
+                    }
                     guard.clock_offset = Some(latest);
                 }
             }
@@ -1286,6 +1293,7 @@ async fn run_streamer(
                     // the lost time instead; the timestamp jump forces a new sync.
                     let (timestamp, skipped) = guard.live_timeline.timestamp(frame.timestamp, Instant::now(), sample_rate);
                     if skipped > 0 {
+                        guard.metrics.observe_rtp_catchup(skipped);
                         tracing::info!(skipped_ms=skipped as f64 * 1000.0 / sample_rate as f64, "Live RTP timeline caught up after capture gap");
                     }
                     timestamp
@@ -1298,6 +1306,9 @@ async fn run_streamer(
                     || (guard.live_options.max_age.is_some() && guard.current_timestamp as u32 != rtp_ts)
                     || first_packet || last_sync_rtp == 0
                     || rtp_ts.wrapping_sub(last_sync_rtp) >= sample_rate;
+                if need_sync {
+                    guard.metrics.rtp_sync_scheduled.fetch_add(1, Ordering::Relaxed);
+                }
 
                 // Extract PTP sync mode state before borrowing rtp_sender
                 let use_ptp_sync = guard.use_ptp_sync;
@@ -1653,6 +1664,14 @@ mod group_live_regressions {
         streamer.set_rtp_senders(targets).await;
         streamer.set_ptp_sync_mode([9; 8]).await;
         streamer.start_live_with_options(decoder, crate::LiveStreamOptions::low_latency()).await.unwrap();
+        let anchors = sockets.each_ref().map(|socket| {
+            let mut packet = [0u8; 64];
+            let len = socket.recv(&mut packet).unwrap();
+            assert_eq!(packet[1] & 0x7f, 87, "PTP sync must precede audio");
+            packet[..len].to_vec()
+        });
+        assert_eq!(anchors[0], anchors[1], "both receivers must get the same PTP anchor");
+        assert!(producer.diagnostics().rtp_sync_scheduled >= 1);
         let mut previous_nonce = None;
         for _ in 0..5 {
             let mut a = [0u8; 4096]; let mut b = [0u8; 4096];

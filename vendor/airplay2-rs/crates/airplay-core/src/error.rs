@@ -92,6 +92,9 @@ pub enum PairingError {
 /// Errors during RTSP communication.
 #[derive(Error, Debug)]
 pub enum RtspError {
+    #[error("Receiver is in use by another device")]
+    ReceiverInUse,
+
     #[error("Connection refused")]
     ConnectionRefused,
 
@@ -117,6 +120,9 @@ pub enum RtspError {
 /// Errors during audio streaming.
 #[derive(Error, Debug)]
 pub enum StreamingError {
+    #[error("PTP clock negotiation failed")]
+    PtpNegotiation,
+
     #[error("Encoding error: {0}")]
     Encoding(String),
 
