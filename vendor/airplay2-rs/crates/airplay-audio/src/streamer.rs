@@ -208,6 +208,62 @@ struct SendTarget {
     control_dest: Option<SocketAddr>,
 }
 
+/// Closed-loop PI clock-rate compensator for live low-latency streams.
+///
+/// Audio capture hardware (e.g. WASAPI) and the OS monotonic clock used by the
+/// sender thread can differ by tens to hundreds of ppm. Without rate matching,
+/// small local queues (~60-120 ms) will monotonically fill until packets expire
+/// as stale or drain until underruns occur. Adjusting the packet pacing interval
+/// by up to ±0.5% keeps end-to-end local age locked near its initial target
+/// while remaining well within receiver PTP/ASRC tracking range.
+#[derive(Debug, Default)]
+struct LiveDriftController {
+    target_age_ns: Option<f64>,
+    ema_age_ns: f64,
+    integral_ppm: f64,
+}
+
+impl LiveDriftController {
+    fn reset(&mut self) {
+        self.target_age_ns = None;
+        self.ema_age_ns = 0.0;
+        self.integral_ppm = 0.0;
+    }
+
+    /// Observe the age of a just-sent live packet and return the adjusted
+    /// burst duration in nanoseconds.
+    fn adjust_burst_ns(&mut self, base_burst_ns: u64, age: Duration, max_age: Duration) -> u64 {
+        let age_ns = age.as_nanos() as f64;
+        let max_target_ns = (max_age.as_nanos() as f64 * 0.5).max(25_000_000.0);
+        let min_target_ns = 25_000_000.0_f64.min(max_target_ns);
+
+        let target_ns = match self.target_age_ns {
+            Some(t) => t,
+            None => {
+                let t = age_ns.clamp(min_target_ns, max_target_ns);
+                self.target_age_ns = Some(t);
+                self.ema_age_ns = age_ns;
+                return base_burst_ns;
+            }
+        };
+
+        // Smooth out capture-period jitter (e.g. 10 ms WASAPI callbacks).
+        const EMA_ALPHA: f64 = 0.02;
+        self.ema_age_ns += EMA_ALPHA * (age_ns - self.ema_age_ns);
+
+        // Positive error => local queue is growing (capture faster than sender)
+        // => speed up sender slightly (shorten pacing interval).
+        let err_ms = (self.ema_age_ns - target_ns) / 1_000_000.0;
+        // Critically damped PI gains for ~8 ms packet period (zeta ≈ 1.0):
+        // Kp = 100 ppm/ms (0.1 s^-1), Ki_step = 0.02 ppm/ms per packet.
+        self.integral_ppm = (self.integral_ppm + err_ms * 0.02).clamp(-1500.0, 1500.0);
+        let total_ppm = (err_ms * 100.0 + self.integral_ppm).clamp(-5000.0, 5000.0);
+
+        let scale = 1.0 - total_ppm * 1e-6;
+        ((base_burst_ns as f64) * scale).round().max(1.0) as u64
+    }
+}
+
 /// Dedicated OS thread for precise packet timing.
 ///
 /// On Linux, uses `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` with
@@ -247,6 +303,7 @@ fn sender_thread_main(
     let mut max_jitter_ms: f64 = 0.0;
     let mut jitter_sum_ms: f64 = 0.0;
     let mut jitter_exceed_count: u64 = 0;
+    let mut drift_ctrl = LiveDriftController::default();
 
     // Burst buffer for WiFi/BT coexistence
     // Each entry: (wire_packets per target, optional shared sync data)
@@ -285,6 +342,7 @@ fn sender_thread_main(
                     match rx.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(SenderMessage::Resume) => {
                             tracing::debug!("Sender thread: resumed");
+                            drift_ctrl.reset();
                             #[cfg(target_os = "linux")]
                             { next_deadline_ns = monotonic_now_ns(); }
                             #[cfg(not(target_os = "linux"))]
@@ -301,6 +359,7 @@ fn sender_thread_main(
                 continue;
             }
             SenderMessage::Resume => {
+                drift_ctrl.reset();
                 #[cfg(target_os = "linux")]
                 { next_deadline_ns = monotonic_now_ns(); }
                 #[cfg(not(target_os = "linux"))]
@@ -379,6 +438,8 @@ fn sender_thread_main(
                 last_send = send_time;
 
                 // Send all buffered packets
+                let mut any_sent = false;
+                let mut live_age: Option<(Duration, Duration)> = None;
                 for (wire_packets, sync_data, captured_at, max_age) in burst_buffer.drain(..) {
                     if crate::live_policy::expired(captured_at, max_age) {
                         metrics.stale_drops.fetch_add(1, Ordering::Relaxed);
@@ -411,13 +472,35 @@ fn sender_thread_main(
                             }
                         }
                     }
-                    if delivered { metrics.observe_send(captured_at); }
+                    if delivered {
+                        any_sent = true;
+                        if let (Some(at), Some(limit)) = (captured_at, max_age) {
+                            live_age = Some((send_time.saturating_duration_since(at), limit));
+                        }
+                        metrics.observe_send(captured_at);
+                    }
                 }
 
-                // Advance deadline by burst duration
+                // If every packet in this burst was stale and dropped, do not
+                // sleep for a full frame interval: catch up immediately so the
+                // queue drains instead of staying permanently past `max_age`.
+                if !any_sent {
+                    #[cfg(target_os = "linux")]
+                    { next_deadline_ns = monotonic_now_ns(); }
+                    #[cfg(not(target_os = "linux"))]
+                    { next_deadline = std::time::Instant::now(); }
+                    continue;
+                }
+
+                let paced_burst_ns = match live_age {
+                    Some((age, max_age)) => drift_ctrl.adjust_burst_ns(burst_duration_ns, age, max_age),
+                    None => burst_duration_ns,
+                };
+
+                // Advance deadline by (possibly drift-compensated) burst duration
                 #[cfg(target_os = "linux")]
                 {
-                    next_deadline_ns += burst_duration_ns;
+                    next_deadline_ns += paced_burst_ns;
                     // Catch up if we've fallen behind by more than one burst
                     let now_ns = monotonic_now_ns();
                     if now_ns > next_deadline_ns + burst_duration_ns {
@@ -430,7 +513,7 @@ fn sender_thread_main(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    next_deadline += frame_duration * burst_size as u32;
+                    next_deadline += std::time::Duration::from_nanos(paced_burst_ns);
                     let now = std::time::Instant::now();
                     if now > next_deadline + frame_duration * burst_size as u32 {
                         tracing::warn!(
@@ -1622,6 +1705,81 @@ mod live_transport_regressions {
         assert_eq!(stats.stale_drops, 1);
         assert_eq!(stats.packets_sent, 1);
         assert!(stats.capture_to_send_p95_us.unwrap() <= 120_000);
+    }
+
+    #[test]
+    fn drift_controller_tracks_positive_and_negative_clock_offset_without_runaway() {
+        let base_ns: u64 = 7_981_859; // 352 frames @ 44.1 kHz
+        let max_age = Duration::from_millis(120);
+        for drift_ppm in [60.0_f64, -60.0_f64, 250.0_f64] {
+            let mut ctrl = LiveDriftController::default();
+            // Simulate 30 minutes (~225_000 packets) of constant clock drift.
+            let mut age_ns: f64 = 50_000_000.0; // 50 ms initial pipeline age
+            let capture_period_ns = (base_ns as f64) * (1.0 - drift_ppm * 1e-6);
+            let mut max_age_seen_ms = 0.0_f64;
+            let mut min_age_seen_ms = f64::MAX;
+            for _ in 0..225_000 {
+                let paced_ns = ctrl.adjust_burst_ns(
+                    base_ns,
+                    Duration::from_nanos(age_ns.max(0.0) as u64),
+                    max_age,
+                );
+                // Queue age changes by (sender_period - capture_period) each packet.
+                age_ns += (paced_ns as f64) - capture_period_ns;
+                let age_ms = age_ns / 1_000_000.0;
+                max_age_seen_ms = max_age_seen_ms.max(age_ms);
+                min_age_seen_ms = min_age_seen_ms.min(age_ms);
+            }
+            assert!(
+                max_age_seen_ms < 55.0 && min_age_seen_ms > 45.0,
+                "drift={drift_ppm}ppm escaped bounds: min={min_age_seen_ms:.2}ms max={max_age_seen_ms:.2}ms"
+            );
+            let final_ms = age_ns / 1_000_000.0;
+            assert!(
+                (final_ms - 50.0).abs() < 0.2,
+                "drift={drift_ppm}ppm steady-state error too large: {final_ms:.3}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_packets_drain_immediately_without_sleeping_per_drop() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let data_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = SendTarget { data_socket, data_dest: receiver.local_addr().unwrap(), control_socket: None, control_dest: None };
+        let (tx, rx) = bounded(16);
+        let metrics = Arc::new(crate::LiveDiagnostics::default());
+        let worker_metrics = metrics.clone();
+        // Send 10 expired packets followed by 1 fresh packet with a 50 ms frame duration.
+        // Without immediate catchup, dropping 10 expired packets would sleep ~500 ms.
+        for _ in 0..10 {
+            tx.send(SenderMessage::Packet {
+                wire_packets: vec![b"old".to_vec()],
+                sync_data: None,
+                captured_at: Some(std::time::Instant::now() - Duration::from_secs(1)),
+                max_age: Some(Duration::from_millis(120)),
+            }).unwrap();
+        }
+        tx.send(SenderMessage::Packet {
+            wire_packets: vec![b"fresh".to_vec()],
+            sync_data: None,
+            captured_at: Some(std::time::Instant::now()),
+            max_age: Some(Duration::from_millis(120)),
+        }).unwrap();
+        let start = std::time::Instant::now();
+        let worker = std::thread::spawn(move || {
+            sender_thread_main(rx, vec![target], Duration::from_millis(50), 1, worker_metrics, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        });
+        let mut data = [0; 64];
+        let size = receiver.recv(&mut data).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(&data[..size], b"fresh");
+        assert!(elapsed < Duration::from_millis(200), "expired drops slept unnecessarily: {elapsed:?}");
+        drop(tx);
+        worker.join().unwrap();
+        assert_eq!(metrics.snapshot(0).stale_drops, 10);
+        assert_eq!(metrics.snapshot(0).packets_sent, 1);
     }
 
     #[tokio::test]

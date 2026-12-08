@@ -37,7 +37,7 @@ impl LiveStreamOptions {
             buffer_ms: 80,
             startup_ms: 24,
             refill_ms: 24,
-            resume_ms: 8,
+            resume_ms: 24,
             startup_timeout: Duration::from_millis(500),
             sender_capacity: 2,
             max_age: Some(Duration::from_millis(120)),
