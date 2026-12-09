@@ -47,8 +47,9 @@ const SILENCE_AFTER_IDLE: Duration = Duration::from_millis(20);
 
 /// Intervalo de sondeo (ms) mientras inyectamos silencio. En ese modo el
 /// `wait_for_event` no va a llegar —el endpoint está parado y WASAPI no manda
-/// eventos—, así que despertamos a menudo para mantener el ritmo de los frames.
-const IDLE_POLL_MS: u32 = 8;
+/// eventos—, así que despertamos cada 4 ms (< medio paquete de 7.98 ms) para
+/// mantener un ritmo de silencio suave sin huecos de 9 ms.
+const IDLE_POLL_MS: u32 = 4;
 
 /// Como mucho un aviso de "sin eventos" cada este tiempo (si no, el log se
 /// llena a razón de uno cada 3 s durante todo un silencio).
@@ -549,7 +550,8 @@ fn capture_thread_main(
             IDLE_POLL_MS
         } else {
             let until_idle = SILENCE_AFTER_IDLE.saturating_sub(last_real_audio.elapsed());
-            (until_idle.as_millis().max(1) as u32).min(EVENT_TIMEOUT_MS)
+            let ceil_ms = ((until_idle.as_micros() + 999) / 1_000).max(1) as u32;
+            ceil_ms.min(EVENT_TIMEOUT_MS)
         };
 
         if h_event.wait_for_event(wait_ms).is_err() {

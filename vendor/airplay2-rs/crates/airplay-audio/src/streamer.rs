@@ -497,30 +497,35 @@ fn sender_thread_main(
                     None => burst_duration_ns,
                 };
 
-                // Advance deadline by (possibly drift-compensated) burst duration
+                // Advance deadline by (possibly drift-compensated) burst duration.
+                // If we already fell behind by at least one full burst (e.g.
+                // after an underrun/Buffering stall), schedule the next burst a
+                // full interval from `now` instead of resetting to `now` (which
+                // would burst-fire the next packet immediately and drain the
+                // queue straight into another underrun).
                 #[cfg(target_os = "linux")]
                 {
                     next_deadline_ns += paced_burst_ns;
-                    // Catch up if we've fallen behind by more than one burst
                     let now_ns = monotonic_now_ns();
-                    if now_ns > next_deadline_ns + burst_duration_ns {
+                    if now_ns > next_deadline_ns {
                         tracing::warn!(
                             "Sender thread fell behind by {:.2}ms, resetting deadline",
                             (now_ns - next_deadline_ns) as f64 / 1_000_000.0
                         );
-                        next_deadline_ns = now_ns;
+                        next_deadline_ns = now_ns + paced_burst_ns;
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    next_deadline += std::time::Duration::from_nanos(paced_burst_ns);
+                    let paced_burst = std::time::Duration::from_nanos(paced_burst_ns);
+                    next_deadline += paced_burst;
                     let now = std::time::Instant::now();
-                    if now > next_deadline + frame_duration * burst_size as u32 {
+                    if now > next_deadline {
                         tracing::warn!(
                             "Sender thread fell behind by {:.2}ms, resetting deadline",
                             (now - next_deadline).as_secs_f64() * 1000.0
                         );
-                        next_deadline = now;
+                        next_deadline = now + paced_burst;
                     }
                 }
             }
@@ -1395,13 +1400,22 @@ async fn run_streamer(
                     tracing::info!("Sending first audio packet with marker bit set");
                 }
 
+                let queued_in_sender = sender_tx.as_ref().map_or(0usize, |tx| tx.len());
+                let queued_delay = frame_duration.saturating_mul(queued_in_sender as u32);
+                let queued_delay_ns = queued_delay.as_nanos().min(u64::MAX as u128) as u64;
+
                 let rtp_ts = if guard.live_options.max_age.is_some() {
                     // Decoder timestamps only count received samples, so capture
                     // gaps (underruns, sender deadline resets) would leave the RTP
                     // timeline permanently behind real time and the receiver drops
                     // every packet as late once the lag exceeds its buffer. Skip
                     // the lost time instead; the timestamp jump forces a new sync.
-                    let (timestamp, skipped) = guard.live_timeline.timestamp(frame.timestamp, Instant::now(), sample_rate);
+                    // Offset `now` by packets already queued in `sender_tx` so
+                    // LiveTimeline tracks the actual wire send time rather than
+                    // burst-encoding ahead into the channel.
+                    let estimated_send_now = Instant::now() + queued_delay;
+                    let (timestamp, skipped) =
+                        guard.live_timeline.timestamp(frame.timestamp, estimated_send_now, sample_rate);
                     if skipped > 0 {
                         guard.metrics.observe_rtp_catchup(skipped);
                         tracing::info!(skipped_ms=skipped as f64 * 1000.0 / sample_rate as f64, "Live RTP timeline caught up after capture gap");
@@ -1428,12 +1442,14 @@ async fn run_streamer(
                     if let Some(ref tx) = sender_tx {
                         // Sender thread path: prepare sync from first sender (shared),
                         // then prepare audio from ALL senders (per-device encryption).
+                        let sync_render_adjusted = render_adjusted.saturating_add(queued_delay_ns);
+                        let sync_ntp = unix_to_ntp(sync_render_adjusted);
                         let sync_data = if need_sync {
                             if use_ptp_sync {
                                 let next_rtp_ts = rtp_ts.wrapping_add(sample_rate / 44100 * 352);
-                                guard.rtp_senders[0].prepare_ptp_sync(rtp_ts, render_adjusted, next_rtp_ts, &ptp_clock_id)?
+                                guard.rtp_senders[0].prepare_ptp_sync(rtp_ts, sync_render_adjusted, next_rtp_ts, &ptp_clock_id)?
                             } else {
-                                guard.rtp_senders[0].prepare_sync(rtp_ts, ntp)?
+                                guard.rtp_senders[0].prepare_sync(rtp_ts, sync_ntp)?
                             }
                         } else {
                             None
@@ -1530,9 +1546,14 @@ async fn run_streamer(
                 // just popped. Wait briefly for the next capture frame instead
                 // of declaring a false underrun and stalling in Buffering.
                 if guard.live_decoder.is_some() && has_sender_thread {
-                    let downstream_busy = sender_tx.as_ref().is_some_and(|tx| !tx.is_empty());
+                    if sender_tx.as_ref().is_some_and(|tx| !tx.is_empty()) {
+                        live_empty_since = None;
+                        drop(guard);
+                        sleep(Duration::from_millis(2)).await;
+                        continue;
+                    }
                     let empty_at = *live_empty_since.get_or_insert_with(Instant::now);
-                    if downstream_busy || empty_at.elapsed() < frame_duration {
+                    if empty_at.elapsed() < frame_duration {
                         drop(guard);
                         sleep(Duration::from_millis(2)).await;
                         continue;
@@ -2001,6 +2022,83 @@ mod live_transport_regressions {
             "10 ms capture cadence triggered false underruns while sender_tx was still fed"
         );
         assert_eq!(stats.stale_drops, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capture_stall_recovery_does_not_cascade_underruns_or_ratchet_rtp() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut rtp = RtpSender::new(receiver.local_addr().unwrap(), 42);
+        rtp.bind(0).unwrap();
+        let options = crate::LiveStreamOptions::low_latency();
+        let (sender, decoder) = LiveAudioDecoder::create_pair_with_max_age(
+            44_100,
+            2,
+            7,
+            options.max_age,
+        );
+        for _ in 0..5 {
+            assert!(sender.try_send(crate::LivePcmFrame {
+                samples: vec![1; 704],
+                channels: 2,
+                sample_rate: 44_100,
+            }));
+        }
+
+        let mut streamer = AudioStreamer::new(StreamConfig::default());
+        streamer.set_rtp_sender(rtp).await;
+        streamer.start_live_with_options(decoder, options).await.unwrap();
+
+        let producer_sender = sender.clone();
+        let producer = std::thread::spawn(move || {
+            let sleeper = spin_sleep::SpinSleeper::default();
+            let frame_period = Duration::from_nanos(352 * 1_000_000_000 / 44_100);
+            let mut next = std::time::Instant::now();
+            // Steady 120 ms, then a 70 ms capture stall, then steady 240 ms.
+            for _ in 0..15 {
+                next += frame_period;
+                if let Some(wait) = next.checked_duration_since(std::time::Instant::now()) {
+                    sleeper.sleep(wait);
+                }
+                let _ = producer_sender.try_send(crate::LivePcmFrame {
+                    samples: vec![1; 704],
+                    channels: 2,
+                    sample_rate: 44_100,
+                });
+            }
+            sleeper.sleep(Duration::from_millis(70));
+            next = std::time::Instant::now();
+            for _ in 0..35 {
+                next += frame_period;
+                if let Some(wait) = next.checked_duration_since(std::time::Instant::now()) {
+                    sleeper.sleep(wait);
+                }
+                let _ = producer_sender.try_send(crate::LivePcmFrame {
+                    samples: vec![1; 704],
+                    channels: 2,
+                    sample_rate: 44_100,
+                });
+            }
+        });
+        tokio::task::spawn_blocking(move || producer.join().unwrap())
+            .await
+            .unwrap();
+
+        let stats = sender.diagnostics();
+        streamer.stop().await.unwrap();
+        // A single 70 ms stall may cause 1-2 underruns, never an 8-15 underrun
+        // oscillation cascade, and skipped RTP frames must stay bounded to the
+        // single stall (< 150 ms).
+        assert!(
+            stats.underruns <= 2,
+            "single capture stall cascaded into {} underruns",
+            stats.underruns
+        );
+        let skipped_ms = stats.rtp_timeline_skipped_frames as f64 * 1000.0 / 44_100.0;
+        assert!(
+            skipped_ms < 150.0,
+            "RTP timeline over-skipped {skipped_ms:.1} ms on a 70 ms stall"
+        );
     }
 }
 
