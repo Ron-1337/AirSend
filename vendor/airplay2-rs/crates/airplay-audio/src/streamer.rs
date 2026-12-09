@@ -1903,7 +1903,7 @@ mod live_transport_regressions {
         let underruns_before = sender.diagnostics().underruns;
         assert!(underruns_before >= 1);
 
-        // Push 2 frames that will expire while still below resume_ms (24 ms = 4 frames).
+        // Push 2 frames that will expire while still below resume_ms (32 ms = 5 frames).
         for _ in 0..2 {
             assert!(sender.try_send(crate::LivePcmFrame {
                 samples: vec![2; 704],
@@ -1913,9 +1913,9 @@ mod live_transport_regressions {
         }
         // Wait until those 2 frames exceed max_age (60 ms).
         tokio::time::sleep(Duration::from_millis(80)).await;
-        // Now push 4 fresh frames; stale frames must have been pruned in Buffering
+        // Now push 5 fresh frames; stale frames must have been pruned in Buffering
         // so resuming sends fresh audio without triggering another underrun.
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert!(sender.try_send(crate::LivePcmFrame {
                 samples: vec![3; 704],
                 channels: 2,
@@ -1947,8 +1947,8 @@ mod live_transport_regressions {
             7,
             options.max_age,
         );
-        // Prime initial 4 frames (>= 24 ms startup_ms).
-        for _ in 0..4 {
+        // Prime initial 5 frames (>= 32 ms startup_ms).
+        for _ in 0..5 {
             assert!(sender.try_send(crate::LivePcmFrame {
                 samples: vec![1; 704],
                 channels: 2,

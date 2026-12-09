@@ -35,11 +35,11 @@ impl LiveStreamOptions {
     pub fn low_latency() -> Self {
         Self {
             buffer_ms: 80,
-            startup_ms: 24,
-            refill_ms: 24,
-            resume_ms: 24,
+            startup_ms: 32,
+            refill_ms: 32,
+            resume_ms: 32,
             startup_timeout: Duration::from_millis(500),
-            sender_capacity: 2,
+            sender_capacity: 4,
             max_age: Some(Duration::from_millis(120)),
         }
     }

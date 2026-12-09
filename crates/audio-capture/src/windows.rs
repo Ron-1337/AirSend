@@ -40,9 +40,10 @@ const EVENT_TIMEOUT_MS: u32 = 3_000;
 
 /// Cuánto tiempo sin chunks reales toleramos antes de dar el endpoint por
 /// inactivo y empezar a inyectar silencio. En modo shared WASAPI entrega cada
-/// ~10 ms (máximo ~18 ms en audio continuo); esperar 100 ms vaciaba el buffer
-/// local de baja latencia (~40-47 ms) en cada pausa/cambio de pista.
-const SILENCE_AFTER_IDLE: Duration = Duration::from_millis(25);
+/// ~10 ms (máximo ~18 ms en audio continuo); usar 20 ms mantiene un margen
+/// amplio frente a los ~40 ms de cola local en baja latencia incluso ante
+/// ráfagas de discontinuidades del driver al pausar.
+const SILENCE_AFTER_IDLE: Duration = Duration::from_millis(20);
 
 /// Intervalo de sondeo (ms) mientras inyectamos silencio. En ese modo el
 /// `wait_for_event` no va a llegar —el endpoint está parado y WASAPI no manda

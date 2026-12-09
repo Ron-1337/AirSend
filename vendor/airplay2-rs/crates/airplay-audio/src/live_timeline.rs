@@ -16,9 +16,20 @@ impl LiveTimeline {
             (now.saturating_duration_since(at).as_nanos() * u128::from(rate) / 1_000_000_000)
                 as u64,
         );
+        if base > expected {
+            // Capture hardware clock (e.g. +60 ppm WASAPI) can run slightly
+            // ahead of the OS monotonic clock. Slide the anchor forward so
+            // accumulated positive clock drift never masks a real capture stall
+            // later in a long session.
+            self.anchor = Some((now, base));
+            return (base as u32, 0);
+        }
         let lag = expected.saturating_sub(base);
         let skipped = if lag > u64::from(rate) / 50 { lag } else { 0 };
         self.offset = self.offset.saturating_add(skipped);
+        if skipped > 0 {
+            self.anchor = Some((now, frame.saturating_add(self.offset)));
+        }
         (frame.saturating_add(self.offset) as u32, skipped)
     }
 }
@@ -78,6 +89,32 @@ mod tests {
                 44100
             ),
             ((frame + 352) as u32, 0)
+        );
+    }
+    #[test]
+    fn positive_clock_drift_does_not_mask_subsequent_capture_stall() {
+        let mut t = LiveTimeline::default();
+        let start = Instant::now();
+        // Simulate 20 minutes of +61 ppm capture clock (base ~73 ms ahead of
+        // the initial start anchor).
+        let mut last_now = start;
+        let mut frame = 0u64;
+        for n in 0..150_000u64 {
+            frame = n * 352;
+            last_now = start + Duration::from_secs_f64(frame as f64 / 44_102.7);
+            let (_, skip) = t.timestamp(frame, last_now, 44_100);
+            assert_eq!(skip, 0);
+        }
+        // Now inject a sudden 65 ms stall; LiveTimeline must catch it up
+        // instead of letting the accumulated +73 ms drift hide the gap.
+        let (_, skipped) = t.timestamp(
+            frame + 352,
+            last_now + Duration::from_millis(65),
+            44_100,
+        );
+        assert!(
+            skipped > 2_000,
+            "expected ~57 ms catchup after 65 ms stall, got {skipped} frames"
         );
     }
 }
