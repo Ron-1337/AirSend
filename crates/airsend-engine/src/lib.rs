@@ -128,6 +128,151 @@ fn register_audio_pump_mmcss() -> Option<MmcssGuard> {
 #[cfg(not(windows))]
 fn register_audio_pump_mmcss() {}
 
+/// Keeps Windows 1 ms system timer resolution active and opts out of Windows 11
+/// background power/timer throttling (EcoQoS) for the duration of an active
+/// audio streaming session, restoring OS defaults automatically on drop.
+#[cfg(windows)]
+struct WindowsStreamingRealtimeGuard {
+    timer_period_set: bool,
+    power_throttling_overridden: bool,
+}
+
+#[cfg(windows)]
+impl WindowsStreamingRealtimeGuard {
+    fn acquire() -> Self {
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+        const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessInformation(
+                hprocess: *mut std::ffi::c_void,
+                processinformationclass: u32,
+                processinformation: *const std::ffi::c_void,
+                processinformationsize: u32,
+            ) -> i32;
+        }
+
+        let timer_period_set = unsafe { timeBeginPeriod(1) == 0 };
+        let power_throttling_overridden = unsafe {
+            let process = GetCurrentProcess();
+            let full_mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            let state_full = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: full_mask,
+                state_mask: 0,
+            };
+            let size = std::mem::size_of::<ProcessPowerThrottlingState>() as u32;
+            if SetProcessInformation(
+                process,
+                PROCESS_POWER_THROTTLING,
+                (&state_full as *const ProcessPowerThrottlingState).cast(),
+                size,
+            ) != 0
+            {
+                true
+            } else {
+                // Fallback for Windows 10 builds without IGNORE_TIMER_RESOLUTION.
+                let state_exec = ProcessPowerThrottlingState {
+                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    state_mask: 0,
+                };
+                SetProcessInformation(
+                    process,
+                    PROCESS_POWER_THROTTLING,
+                    (&state_exec as *const ProcessPowerThrottlingState).cast(),
+                    size,
+                ) != 0
+            }
+        };
+
+        tracing::info!(
+            timer_period_set,
+            power_throttling_overridden,
+            "airplay-pump: Windows realtime timer/power throttling guard active"
+        );
+        Self {
+            timer_period_set,
+            power_throttling_overridden,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsStreamingRealtimeGuard {
+    fn drop(&mut self) {
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uperiod: u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessInformation(
+                hprocess: *mut std::ffi::c_void,
+                processinformationclass: u32,
+                processinformation: *const std::ffi::c_void,
+                processinformationsize: u32,
+            ) -> i32;
+        }
+
+        if self.power_throttling_overridden {
+            let restore = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: 0,
+                state_mask: 0,
+            };
+            unsafe {
+                let _ = SetProcessInformation(
+                    GetCurrentProcess(),
+                    PROCESS_POWER_THROTTLING,
+                    (&restore as *const ProcessPowerThrottlingState).cast(),
+                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+            }
+        }
+        if self.timer_period_set {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_windows_streaming_realtime() -> WindowsStreamingRealtimeGuard {
+    WindowsStreamingRealtimeGuard::acquire()
+}
+
+#[cfg(not(windows))]
+fn acquire_windows_streaming_realtime() {}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LastDevice {
     ip: String,
@@ -1077,6 +1222,7 @@ fn pump_loop(
     use std::time::{Duration, Instant};
 
     let _mmcss = register_audio_pump_mmcss();
+    let _win_rt = acquire_windows_streaming_realtime();
     let mut unexpected_exit = false;
     let mut frames_forwarded = 0u64;
     let mut frames_dropped = 0u64;

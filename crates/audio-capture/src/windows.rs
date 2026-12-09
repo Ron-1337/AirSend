@@ -39,10 +39,10 @@ pub(crate) const CHUNK_FRAMES: usize = 352;
 const EVENT_TIMEOUT_MS: u32 = 3_000;
 
 /// Cuánto tiempo sin chunks reales toleramos antes de dar el endpoint por
-/// inactivo y empezar a inyectar silencio. Por debajo de esto es un hueco
-/// normal entre chunks (uno cada ~8 ms); por encima, que no hay nadie
-/// reproduciendo audio en el dispositivo por defecto.
-const SILENCE_AFTER_IDLE: Duration = Duration::from_millis(100);
+/// inactivo y empezar a inyectar silencio. En modo shared WASAPI entrega cada
+/// ~10 ms (máximo ~18 ms en audio continuo); esperar 100 ms vaciaba el buffer
+/// local de baja latencia (~40-47 ms) en cada pausa/cambio de pista.
+const SILENCE_AFTER_IDLE: Duration = Duration::from_millis(25);
 
 /// Intervalo de sondeo (ms) mientras inyectamos silencio. En ese modo el
 /// `wait_for_event` no va a llegar —el endpoint está parado y WASAPI no manda
@@ -359,7 +359,7 @@ fn capture_thread_main(
     // Samples que ocupa un chunk (352 frames * 2 canales).
     let chunk_samples = CHUNK_FRAMES * target_channels as usize;
     let mut last_real_audio = Instant::now();
-    let mut silence_next = last_real_audio + SILENCE_AFTER_IDLE;
+    let mut silence_next = last_real_audio + chunk_duration;
     let mut last_idle_warn: Option<Instant> = None;
 
     while running.load(Ordering::SeqCst) {
@@ -498,21 +498,26 @@ fn capture_thread_main(
         if idle {
             let now = Instant::now();
             let due = crate::silence::due_chunks(&mut silence_next, now, chunk_duration);
-            for _ in 0..due {
+            for idx in 0..due {
                 // At most four queued chunks, enough for a 15.6 ms timer wake.
                 if tx.len() < 4 {
-                    match tx.try_send(CapturedFrame::new(
+                    let mut frame = CapturedFrame::new(
                         vec![0i16; chunk_samples],
                         target_channels,
                         target_rate,
-                    )) {
+                    );
+                    let offset_chunks = (due - 1 - idx) as u32;
+                    frame.captured_at = now
+                        .checked_sub(chunk_duration * offset_chunks)
+                        .unwrap_or(now);
+                    match tx.try_send(frame) {
                         Ok(()) => chunks_silence += 1,
                         Err(_) => chunks_dropped += 1,
                     }
                 }
             }
         } else {
-            silence_next = last_real_audio + SILENCE_AFTER_IDLE;
+            silence_next = last_real_audio + chunk_duration;
         }
 
         if last_report.elapsed() >= DIAGNOSTICS_INTERVAL {

@@ -885,6 +885,13 @@ impl AudioStreamer {
             {
                 let mut guard = self.inner.lock().await;
                 decode_some_inner(&mut guard)?;
+                while guard.buffer.peek().is_some_and(|f| {
+                    crate::live_policy::expired(f.captured_at, guard.live_options.max_age)
+                }) {
+                    guard.buffer.pop();
+                    guard.metrics.stale_drops.fetch_add(1, Ordering::Relaxed);
+                    guard.metrics.force_sync.store(true, Ordering::Release);
+                }
                 let fill_pct = guard.buffer.fill_percentage();
                 let frame_count = guard.buffer.len();
 
@@ -916,7 +923,7 @@ impl AudioStreamer {
                 }
             }
             // Small delay before retry
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
 
         if self.task.is_none() {
@@ -1127,14 +1134,16 @@ fn decode_some_inner(inner: &mut StreamerInner) -> Result<()> {
     let frames_per_packet = format.frames_per_packet as usize;
     let is_live = inner.live_decoder.is_some();
 
-    // Decode 3 frames per batch to minimize blocking in send loop.
-    // Very small batches ensure minimal interference with precise timing.
-    // With 2ms timeout per frame, worst case is ~6ms blocking.
-    for _ in 0..3 {
+    // For live streams, drain immediately available frames non-blockingly so
+    // we never stall the Tokio worker (or hold `inner` lock) waiting on coarse
+    // OS timers (e.g. 15.6 ms ticks on Windows) when capture hasn't delivered
+    // the next packet yet.
+    let max_batch = if is_live { 8 } else { 3 };
+    for _ in 0..max_batch {
         if inner.buffer.is_full() { break; }
         // Try live decoder first (for Bluetooth/external sources), then file decoder
         let frame = if let Some(ref mut live_decoder) = inner.live_decoder {
-            live_decoder.decode_resampled(&format, frames_per_packet)?
+            live_decoder.try_decode_resampled(&format, frames_per_packet)?
         } else if let Some(ref mut decoder) = inner.decoder {
             decoder.decode_resampled(&format, frames_per_packet)?
         } else {
@@ -1223,7 +1232,12 @@ async fn run_streamer(
             // Preserve file buffering; live input uses an independent local
             // policy so receiver latency never silently configures these queues.
             let refill = if guard.live_decoder.is_some() {
-                guard.buffer.buffered_ms() < guard.live_options.refill_ms
+                let threshold = if guard.state == StreamerState::Buffering {
+                    guard.live_options.resume_ms.max(guard.live_options.refill_ms)
+                } else {
+                    guard.live_options.refill_ms
+                };
+                guard.buffer.buffered_ms() < threshold
             } else { guard.buffer.fill_percentage() < 40.0 };
             if refill {
                 let decode_start = Instant::now();
@@ -1235,6 +1249,14 @@ async fn run_streamer(
                         decode_elapsed.as_secs_f64() * 1000.0
                     );
                 }
+            }
+
+            // Expire stale frames BEFORE checking Buffering readiness so stale
+            // frames never trigger a false Buffering -> Streaming -> Underrun cycle.
+            while guard.buffer.peek().is_some_and(|f| crate::live_policy::expired(f.captured_at, guard.live_options.max_age)) {
+                guard.buffer.pop();
+                guard.metrics.stale_drops.fetch_add(1, Ordering::Relaxed);
+                guard.metrics.force_sync.store(true, Ordering::Release);
             }
 
             // Check for recovery from Buffering state
@@ -1260,9 +1282,14 @@ async fn run_streamer(
                         state_cache.store(StreamerState::Stopped as u8, Ordering::Relaxed);
                         break;
                     } else {
-                        // Still buffering, wait and retry
+                        // Still buffering, wait briefly and retry
+                        let wait = if guard.live_decoder.is_some() {
+                            Duration::from_millis(2)
+                        } else {
+                            Duration::from_millis(10)
+                        };
                         drop(guard);
-                        sleep(Duration::from_millis(10)).await;
+                        sleep(wait).await;
                         // Reset deadline after buffering stall
                         next_deadline = Instant::now();
                         continue;
@@ -1270,11 +1297,6 @@ async fn run_streamer(
                 }
             }
 
-            while guard.buffer.peek().is_some_and(|f| crate::live_policy::expired(f.captured_at, guard.live_options.max_age)) {
-                guard.buffer.pop();
-                guard.metrics.stale_drops.fetch_add(1, Ordering::Relaxed);
-                guard.metrics.force_sync.store(true, Ordering::Release);
-            }
             guard.metrics.encoder_buffer_ms.store(guard.buffer.buffered_ms() as u64, Ordering::Relaxed);
             let frame = guard.buffer.pop();
             if let Some(frame) = frame {
@@ -1797,6 +1819,98 @@ mod live_transport_regressions {
         let _control_clone = streamer.clone();
         tokio::time::timeout(Duration::from_secs(1), streamer.stop()).await.unwrap().unwrap();
         assert!(sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn live_decode_some_inner_is_non_blocking_when_channel_is_empty() {
+        let (sender, mut decoder) = LiveAudioDecoder::create_pair_with_max_age(
+            44_100,
+            2,
+            7,
+            Some(Duration::from_millis(120)),
+        );
+        // Set a huge blocking timeout to prove decode_some_inner uses try_recv
+        // and never stalls on OS timer ticks when no frame is ready.
+        decoder.set_recv_timeout(Duration::from_millis(250));
+        assert!(sender.try_send(crate::LivePcmFrame {
+            samples: vec![1; 704],
+            channels: 2,
+            sample_rate: 44_100,
+        }));
+
+        let streamer = AudioStreamer::new(StreamConfig::default());
+        {
+            let mut inner = streamer.inner.lock().await;
+            inner.live_options = crate::LiveStreamOptions::low_latency();
+            inner.buffer = AudioBuffer::new(inner.config.audio_format, inner.live_options.buffer_ms);
+            inner.live_decoder = Some(decoder);
+
+            let start = std::time::Instant::now();
+            decode_some_inner(&mut inner).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(inner.buffer.len(), 1);
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "decode_some_inner blocked on empty live channel: {elapsed:?}"
+            );
+        }
+        drop(sender);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffering_prunes_stale_frames_before_resuming_without_extra_underrun() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut rtp = RtpSender::new(receiver.local_addr().unwrap(), 42);
+        rtp.bind(0).unwrap();
+        let mut options = crate::LiveStreamOptions::low_latency();
+        options.startup_ms = 0;
+        options.max_age = Some(Duration::from_millis(60));
+        let (sender, decoder) = LiveAudioDecoder::create_pair_with_max_age(
+            44_100,
+            2,
+            7,
+            options.max_age,
+        );
+
+        let mut streamer = AudioStreamer::new(StreamConfig::default());
+        streamer.set_rtp_sender(rtp).await;
+        streamer.start_live_with_options(decoder, options).await.unwrap();
+
+        // Let the streamer enter Buffering once with an empty input queue.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let underruns_before = sender.diagnostics().underruns;
+        assert!(underruns_before >= 1);
+
+        // Push 2 frames that will expire while still below resume_ms (24 ms = 4 frames).
+        for _ in 0..2 {
+            assert!(sender.try_send(crate::LivePcmFrame {
+                samples: vec![2; 704],
+                channels: 2,
+                sample_rate: 44_100,
+            }));
+        }
+        // Wait until those 2 frames exceed max_age (60 ms).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Now push 4 fresh frames; stale frames must have been pruned in Buffering
+        // so resuming sends fresh audio without triggering another underrun.
+        for _ in 0..4 {
+            assert!(sender.try_send(crate::LivePcmFrame {
+                samples: vec![3; 704],
+                channels: 2,
+                sample_rate: 44_100,
+            }));
+        }
+        let mut buf = [0u8; 2048];
+        let size = receiver.recv(&mut buf).unwrap();
+        assert!(size > 0);
+        let stats = sender.diagnostics();
+        assert_eq!(stats.stale_drops, 2);
+        assert_eq!(
+            stats.underruns, underruns_before,
+            "stale frames in Buffering caused a false resume -> extra underrun"
+        );
+        streamer.stop().await.unwrap();
     }
 }
 

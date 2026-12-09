@@ -108,6 +108,12 @@ enum LiveInput {
 }
 impl LiveInput {
     fn is_empty(&self) -> bool { match self { Self::External(rx) => rx.is_empty(), Self::Timed(rx) => rx.is_empty() } }
+    fn try_recv(&self) -> std::result::Result<TimedPcmFrame, crossbeam_channel::TryRecvError> {
+        match self {
+            Self::Timed(rx) => rx.try_recv(),
+            Self::External(rx) => rx.try_recv().map(|pcm| TimedPcmFrame { pcm, captured_at: std::time::Instant::now() }),
+        }
+    }
     fn recv_timeout(&self, timeout: Duration) -> std::result::Result<TimedPcmFrame, crossbeam_channel::RecvTimeoutError> {
         match self {
             Self::Timed(rx) => rx.recv_timeout(timeout),
@@ -234,6 +240,10 @@ impl LiveAudioDecoder {
 
     /// Decode next frame of audio.
     pub fn decode_frame(&mut self) -> Result<Option<DecodedFrame>> {
+        self.decode_frame_inner(true)
+    }
+
+    fn decode_frame_inner(&mut self, blocking: bool) -> Result<Option<DecodedFrame>> {
         if self.eof {
             return Ok(None);
         }
@@ -243,44 +253,57 @@ impl LiveAudioDecoder {
         self.position_samples += skipped;
         self.output_position += skipped;
         self.accounted_evictions = evicted;
-        let deadline = std::time::Instant::now() + self.recv_timeout;
+        let deadline = blocking.then(|| std::time::Instant::now() + self.recv_timeout);
         loop {
-        match self.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(timed) => {
-                let frame = timed.pcm;
-                if frame.channels == 0 || frame.sample_rate == 0 { continue; }
-                self.metrics.observe_queue_age(timed.captured_at);
-                if crate::live_policy::expired(Some(timed.captured_at), self.max_age) {
-                    let skipped = (frame.samples.len() / frame.channels as usize) as u64;
-                    self.position_samples += skipped;
-                    self.output_position += skipped;
-                    self.metrics.stale_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if std::time::Instant::now() >= deadline { return Ok(None); }
-                    continue;
+            let received = if let Some(deadline) = deadline {
+                match self.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                    Ok(timed) => Ok(timed),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(false),
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(true),
                 }
-                self.last_received_at = Some(timed.captured_at);
-                let num_frames = frame.samples.len() / frame.channels as usize;
-                let decoded = DecodedFrame {
-                    samples: frame.samples,
-                    channels: frame.channels,
-                    sample_rate: frame.sample_rate,
-                    timestamp: self.position_samples,
-                };
-                self.position_samples += num_frames as u64;
-                return Ok(Some(decoded));
+            } else {
+                match self.rx.try_recv() {
+                    Ok(timed) => Ok(timed),
+                    Err(crossbeam_channel::TryRecvError::Empty) => Err(false),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => Err(true),
+                }
+            };
+            match received {
+                Ok(timed) => {
+                    let frame = timed.pcm;
+                    if frame.channels == 0 || frame.sample_rate == 0 { continue; }
+                    self.metrics.observe_queue_age(timed.captured_at);
+                    if crate::live_policy::expired(Some(timed.captured_at), self.max_age) {
+                        let skipped = (frame.samples.len() / frame.channels as usize) as u64;
+                        self.position_samples += skipped;
+                        self.output_position += skipped;
+                        self.metrics.stale_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if deadline.is_some_and(|d| std::time::Instant::now() >= d) { return Ok(None); }
+                        continue;
+                    }
+                    self.last_received_at = Some(timed.captured_at);
+                    let num_frames = frame.samples.len() / frame.channels as usize;
+                    let decoded = DecodedFrame {
+                        samples: frame.samples,
+                        channels: frame.channels,
+                        sample_rate: frame.sample_rate,
+                        timestamp: self.position_samples,
+                    };
+                    self.position_samples += num_frames as u64;
+                    return Ok(Some(decoded));
+                }
+                Err(false) => {
+                    // Timeout or empty - no data available but stream may continue
+                    tracing::trace!("Live decoder: no data available");
+                    return Ok(None);
+                }
+                Err(true) => {
+                    // Channel disconnected - mark EOF
+                    tracing::debug!("Live decoder: channel disconnected, marking EOF");
+                    self.eof = true;
+                    return Ok(None);
+                }
             }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                // Timeout - no data available but stream may continue
-                tracing::trace!("Live decoder: receive timeout (no data)");
-                return Ok(None);
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                // Channel disconnected - mark EOF
-                tracing::debug!("Live decoder: channel disconnected, marking EOF");
-                self.eof = true;
-                return Ok(None);
-            }
-        }
         }
     }
 
@@ -292,6 +315,25 @@ impl LiveAudioDecoder {
         &mut self,
         target_format: &AudioFormat,
         frames_per_packet: usize,
+    ) -> Result<Option<DecodedFrame>> {
+        self.decode_resampled_inner(target_format, frames_per_packet, true)
+    }
+
+    /// Non-blocking variant of `decode_resampled` that drains only frames
+    /// already queued in the live input channel without waiting on OS timers.
+    pub fn try_decode_resampled(
+        &mut self,
+        target_format: &AudioFormat,
+        frames_per_packet: usize,
+    ) -> Result<Option<DecodedFrame>> {
+        self.decode_resampled_inner(target_format, frames_per_packet, false)
+    }
+
+    fn decode_resampled_inner(
+        &mut self,
+        target_format: &AudioFormat,
+        frames_per_packet: usize,
+        blocking: bool,
     ) -> Result<Option<DecodedFrame>> {
         let target_rate = target_format.sample_rate.as_hz();
         let source_rate = self.sample_rate;
@@ -318,7 +360,7 @@ impl LiveAudioDecoder {
 
         // Collect frames until we have enough samples
         while collected_samples.len() < target_samples {
-            match self.decode_frame()? {
+            match self.decode_frame_inner(blocking)? {
                 Some(frame) => {
                     collected_at = collected_at.or(self.last_received_at);
                     if source_rate == target_rate {
