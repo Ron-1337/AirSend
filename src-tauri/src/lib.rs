@@ -1,9 +1,12 @@
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use airsend_engine::host::init_tracing;
 use airsend_engine::preferences::{AudioOptions, ReceiverPreferences, ReceiverPreferencesPatch};
 use airsend_engine::{AppHandle, ConnectionInfo, LastDevice, ReceiverVolume, StreamingInfo};
 use cap_core::Device;
+use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
@@ -328,36 +331,180 @@ fn open_latest_release(app: tauri::AppHandle) -> Result<(), String> {
 struct TrayItems {
     show: MenuItem<tauri::Wry>,
     playback: MenuItem<tauri::Wry>,
+    restart: MenuItem<tauri::Wry>,
     playback_state: Mutex<TrayPlaybackState>,
     quit: MenuItem<tauri::Wry>,
 }
 
 struct TrayPlaybackState {
     language: String,
+    can_start: bool,
     can_stop: bool,
 }
 
-fn tray_labels(lang: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+fn tray_labels(
+    lang: &str,
+) -> Option<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+)> {
     match lang {
         "es" => Some((
             "Mostrar / ocultar ventana",
             "Iniciar reproducción",
             "Detener reproducción",
+            "Reiniciar AirPlay",
             "Salir",
         )),
         "en" => Some((
             "Show / hide window",
             "Quick start playback",
             "Stop playback",
+            "Restart AirPlay",
             "Quit",
         )),
         _ => None,
     }
 }
 
+/// Renders a crisp 32x32 anti-aliased RGBA tray icon:
+/// - `active = true`: green play triangle (▶) with dark outline
+/// - `active = false`: light square (■) with dark outline
+fn build_tray_icon(active: bool) -> Image<'static> {
+    const SIZE: u32 = 32;
+    const SAMPLES: usize = 4;
+    const BORDER: f32 = 1.6;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    let fill: [f32; 3] = if active {
+        [34.0, 197.0, 94.0] // emerald green triangle
+    } else {
+        [226.0, 232.0, 240.0] // light slate square
+    };
+    let stroke: [f32; 3] = if active {
+        [15.0, 23.0, 42.0]
+    } else {
+        [30.0, 41.0, 59.0]
+    };
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let mut r_sum = 0.0f32;
+            let mut g_sum = 0.0f32;
+            let mut b_sum = 0.0f32;
+            let mut a_sum = 0.0f32;
+
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+                    let d = if active {
+                        sd_triangle(px, py, (8.0, 5.0), (26.5, 16.0), (8.0, 27.0))
+                    } else {
+                        sd_rounded_box(px - 16.0, py - 16.0, 9.0, 9.0, 2.0)
+                    };
+                    if d <= 0.0 {
+                        let color = if d <= -BORDER { fill } else { stroke };
+                        r_sum += color[0];
+                        g_sum += color[1];
+                        b_sum += color[2];
+                        a_sum += 1.0;
+                    }
+                }
+            }
+
+            let idx = ((y * SIZE + x) * 4) as usize;
+            if a_sum > 0.0 {
+                rgba[idx] = (r_sum / a_sum).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (g_sum / a_sum).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (b_sum / a_sum).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = ((a_sum / (SAMPLES * SAMPLES) as f32) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Image::new_owned(rgba, SIZE, SIZE)
+}
+
+fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, radius: f32) -> f32 {
+    let qx = px.abs() - (bx - radius);
+    let qy = py.abs() - (by - radius);
+    let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    out + inside - radius
+}
+
+fn sd_triangle(px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
+    let e0 = (p1.0 - p0.0, p1.1 - p0.1);
+    let e1 = (p2.0 - p1.0, p2.1 - p1.1);
+    let e2 = (p0.0 - p2.0, p0.1 - p2.1);
+    let v0 = (px - p0.0, py - p0.1);
+    let v1 = (px - p1.0, py - p1.1);
+    let v2 = (px - p2.0, py - p2.1);
+
+    let dot = |a: (f32, f32), b: (f32, f32)| a.0 * b.0 + a.1 * b.1;
+    let clamp01 = |t: f32| t.clamp(0.0, 1.0);
+
+    let pq0 = (
+        v0.0 - e0.0 * clamp01(dot(v0, e0) / dot(e0, e0)),
+        v0.1 - e0.1 * clamp01(dot(v0, e0) / dot(e0, e0)),
+    );
+    let pq1 = (
+        v1.0 - e1.0 * clamp01(dot(v1, e1) / dot(e1, e1)),
+        v1.1 - e1.1 * clamp01(dot(v1, e1) / dot(e1, e1)),
+    );
+    let pq2 = (
+        v2.0 - e2.0 * clamp01(dot(v2, e2) / dot(e2, e2)),
+        v2.1 - e2.1 * clamp01(dot(v2, e2) / dot(e2, e2)),
+    );
+
+    let s = (e0.0 * e2.1 - e0.1 * e2.0).signum();
+    let d0 = (dot(pq0, pq0), s * (v0.0 * e0.1 - v0.1 * e0.0));
+    let d1 = (dot(pq1, pq1), s * (v1.0 * e1.1 - v1.1 * e1.0));
+    let d2 = (dot(pq2, pq2), s * (v2.0 * e2.1 - v2.1 * e2.0));
+    let d_dist = d0.0.min(d1.0).min(d2.0);
+    let d_sign = d0.1.min(d1.1).min(d2.1);
+    -d_dist.sqrt() * d_sign.signum()
+}
+
+fn emit_tray_playback_action(app: &tauri::AppHandle, action: &'static str) {
+    if let Err(error) = app.emit_to("main", "airplay://tray-playback", action) {
+        tracing::warn!(%error, action, "Could not send tray playback action");
+        show_main_window(app);
+    }
+}
+
+fn toggle_tray_airplay(app: &tauri::AppHandle) {
+    let state = app.state::<TrayItems>();
+    let action = match state.playback_state.lock() {
+        Ok(playback) => {
+            if playback.can_stop {
+                Some("stop")
+            } else if playback.can_start {
+                Some("start")
+            } else {
+                None
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not read tray playback state");
+            return;
+        }
+    };
+    match action {
+        Some(action) => emit_tray_playback_action(app, action),
+        None => show_main_window(app),
+    }
+}
+
 #[tauri::command]
 fn set_tray_language(lang: String, state: State<'_, TrayItems>) -> Result<(), String> {
-    let (show, start, stop, quit) =
+    let (show, start, stop, restart, quit) =
         tray_labels(&lang).ok_or_else(|| "unsupported language".to_string())?;
     let playback_label = {
         let mut playback = state.playback_state.lock().map_err(|e| e.to_string())?;
@@ -373,6 +520,7 @@ fn set_tray_language(lang: String, state: State<'_, TrayItems>) -> Result<(), St
         .playback
         .set_text(playback_label)
         .map_err(|e| e.to_string())?;
+    state.restart.set_text(restart).map_err(|e| e.to_string())?;
     state.quit.set_text(quit).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -381,12 +529,14 @@ fn set_tray_language(lang: String, state: State<'_, TrayItems>) -> Result<(), St
 fn set_tray_playback_state(
     can_start: bool,
     can_stop: bool,
+    app: tauri::AppHandle,
     state: State<'_, TrayItems>,
 ) -> Result<(), String> {
     let playback_label = {
         let mut playback = state.playback_state.lock().map_err(|e| e.to_string())?;
-        let (_, start, stop, _) =
+        let (_, start, stop, _, _) =
             tray_labels(&playback.language).ok_or_else(|| "unsupported language".to_string())?;
+        playback.can_start = can_start;
         playback.can_stop = can_stop;
         if can_stop {
             stop
@@ -394,14 +544,27 @@ fn set_tray_playback_state(
             start
         }
     };
+    let enabled = can_start || can_stop;
     state
         .playback
         .set_text(playback_label)
         .map_err(|e| e.to_string())?;
     state
         .playback
-        .set_enabled(can_start || can_stop)
+        .set_enabled(enabled)
         .map_err(|e| e.to_string())?;
+    state
+        .restart
+        .set_enabled(enabled)
+        .map_err(|e| e.to_string())?;
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_icon(Some(build_tray_icon(can_stop)));
+        let _ = tray.set_tooltip(Some(if can_stop {
+            "AirSend — AirPlay"
+        } else {
+            "AirSend"
+        }));
+    }
     Ok(())
 }
 
@@ -410,41 +573,33 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<TrayItems> {
     let playback_item = MenuItemBuilder::with_id("playback", "Iniciar reproducción")
         .enabled(false)
         .build(app)?;
+    let restart_item = MenuItemBuilder::with_id("restart", "Reiniciar AirPlay")
+        .enabled(false)
+        .build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Salir").build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&show_item)
         .separator()
         .item(&playback_item)
+        .item(&restart_item)
         .separator()
         .item(&quit_item)
         .build()?;
 
-    let mut builder = TrayIconBuilder::with_id("main")
+    let click_seq = Arc::new(AtomicU64::new(0));
+    let last_double_click: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let click_seq_handler = click_seq.clone();
+    let last_double_click_handler = last_double_click.clone();
+
+    TrayIconBuilder::with_id("main")
+        .icon(build_tray_icon(false))
         .tooltip("AirSend")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => toggle_main_window(app),
-            "playback" => {
-                let state = app.state::<TrayItems>();
-                let action = match state.playback_state.lock() {
-                    Ok(playback) => {
-                        if playback.can_stop {
-                            "stop"
-                        } else {
-                            "start"
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "Could not read tray playback state");
-                        return;
-                    }
-                };
-                if let Err(error) = app.emit_to("main", "airplay://tray-playback", action) {
-                    tracing::warn!(%error, "Could not send tray playback action");
-                    show_main_window(app);
-                }
-            }
+            "playback" => toggle_tray_airplay(app),
+            "restart" => emit_tray_playback_action(app, "restart"),
             "quit" => {
                 let app = app.clone();
                 let engine = app.state::<AppHandle>().inner().clone();
@@ -457,28 +612,50 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<TrayItems> {
             }
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            // Windows emits both press and release. Toggle only on release
-            // so one click cannot immediately reverse its own window change.
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(move |tray, event| match event {
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                // Cancel any pending single-click AirPlay toggle and open the window.
+                click_seq_handler.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut guard) = last_double_click_handler.lock() {
+                    *guard = Some(Instant::now());
+                }
+                show_main_window(tray.app_handle());
+            }
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
-                toggle_main_window(tray.app_handle());
+            } => {
+                // Ignore the trailing mouse-up of a double-click.
+                if let Ok(guard) = last_double_click_handler.lock() {
+                    if guard.is_some_and(|at| at.elapsed() < Duration::from_millis(350)) {
+                        return;
+                    }
+                }
+                let seq = click_seq_handler.fetch_add(1, Ordering::SeqCst) + 1;
+                let seq_ref = click_seq_handler.clone();
+                let app = tray.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                    if seq_ref.load(Ordering::SeqCst) == seq {
+                        toggle_tray_airplay(&app);
+                    }
+                });
             }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
+            _ => {}
+        })
+        .build(app)?;
 
     Ok(TrayItems {
         show: show_item,
         playback: playback_item,
+        restart: restart_item,
         playback_state: Mutex::new(TrayPlaybackState {
             language: "es".into(),
+            can_start: false,
             can_stop: false,
         }),
         quit: quit_item,
@@ -589,4 +766,41 @@ pub fn run() {
 
     // `_log_guard` se dropea aquí al salir, drenando los últimos logs.
     drop(_log_guard);
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+
+    fn pixel(img: &Image<'_>, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * img.width() + x) * 4) as usize;
+        let d = img.rgba();
+        [d[idx], d[idx + 1], d[idx + 2], d[idx + 3]]
+    }
+
+    #[test]
+    fn tray_icons_render_distinct_triangle_and_square_shapes() {
+        let active = build_tray_icon(true);
+        let idle = build_tray_icon(false);
+        assert_eq!((active.width(), active.height()), (32, 32));
+        assert_eq!((idle.width(), idle.height()), (32, 32));
+        assert_ne!(active.rgba(), idle.rgba());
+
+        // Corners are transparent in both icons.
+        assert_eq!(pixel(&active, 0, 0)[3], 0);
+        assert_eq!(pixel(&idle, 0, 0)[3], 0);
+
+        // Center (15, 16) is opaque fill in both icons.
+        let tri_center = pixel(&active, 15, 16);
+        assert_eq!(tri_center[3], 255);
+        assert!(tri_center[1] > tri_center[0], "triangle should be green: {tri_center:?}");
+
+        let sq_center = pixel(&idle, 16, 16);
+        assert_eq!(sq_center[3], 255);
+        assert!(sq_center[0] > 200 && sq_center[1] > 200 && sq_center[2] > 200);
+
+        // Top-right corner of the square (23, 9) is filled in square, empty in triangle.
+        assert_eq!(pixel(&idle, 23, 9)[3], 255);
+        assert_eq!(pixel(&active, 23, 9)[3], 0);
+    }
 }

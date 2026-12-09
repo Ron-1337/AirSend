@@ -398,6 +398,23 @@ async function stopPlay() {
   }
 }
 
+let restarting = false;
+
+async function restartPlay() {
+  if (restarting || stopping || latencyApplying) return;
+  const dev = connectedId ? known.get(connectedId) : null;
+  if (!dev) return;
+  restarting = true;
+  try {
+    if (playing || actionBusy) {
+      await stopPlay();
+    }
+    await startPlay();
+  } finally {
+    restarting = false;
+  }
+}
+
 playBtn.addEventListener("click", () => {
   if (playing) void stopPlay();
   else void startPlay();
@@ -669,9 +686,10 @@ queueMicrotask(() => void initialize());
 
 async function initialize() {
   // Register before enabling tray controls or restoring the saved receiver.
-  await listen<"start" | "stop">("airplay://tray-playback", (event) => {
+  await listen<"start" | "stop" | "restart">("airplay://tray-playback", (event) => {
     if (event.payload === "start") void startPlay();
     else if (event.payload === "stop") void stopPlay();
+    else if (event.payload === "restart") void restartPlay();
   });
   await Promise.all([preloadSavedVolume(), preloadSavedLatency(), preloadMultiDevice(), preloadLocalBuffer(), loadAudioOptions().catch(e => showToast(String(e)))]);
   await bootstrap();

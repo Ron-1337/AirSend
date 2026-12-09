@@ -115,6 +115,14 @@ async function previewUrl() {
   const trayStarts=await idle.evaluate(()=>window.__mockCalls.filter(x=>x.command==='start_streaming').map(x=>x.args));
   assert.equal(trayStarts.length,2);
   assert.deepEqual(trayStarts[1],trayStarts[0],'Quick start must reuse the receiver, volume and latency');
+  await idle.evaluate(()=>{
+    window.__mockEmit('airplay://tray-playback','restart');
+    window.__mockEmit('airplay://tray-playback','restart');
+  });
+  await idle.waitForFunction(()=>window.__mockCalls.filter(x=>x.command==='start_streaming').length===3);
+  await idle.waitForFunction(()=>document.querySelector('#player-status').textContent==='playing');
+  assert.equal(await idle.evaluate(()=>window.__mockCalls.filter(x=>x.command==='stop_streaming').length),2);
+  assert.equal(await idle.evaluate(()=>window.__mockCalls.filter(x=>x.command==='disconnect_device').length),2);
   await idle.setViewportSize({width:600,height:760});
   assert.equal(await idle.locator('#lang-toggle').isVisible(),true);
   assert.equal(await idle.locator('#check-updates').isVisible(),true);

@@ -506,7 +506,7 @@ fn capture_thread_main(
                         target_channels,
                         target_rate,
                     );
-                    let offset_chunks = (due - 1 - idx) as u32;
+                    let offset_chunks = (due - idx) as u32;
                     frame.captured_at = now
                         .checked_sub(chunk_duration * offset_chunks)
                         .unwrap_or(now);

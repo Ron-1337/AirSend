@@ -1203,6 +1203,10 @@ async fn run_streamer(
 
     // Use absolute deadline scheduling so processing time doesn't cause drift
     let mut next_deadline = Instant::now();
+    // Tracks how long `guard.buffer` has remained empty while waiting for the
+    // next live capture callback so brief phase offsets don't trigger a false
+    // underrun while `sender_thread` is still pacing its last popped packet.
+    let mut live_empty_since: Option<Instant> = None;
 
     loop {
         {
@@ -1300,6 +1304,7 @@ async fn run_streamer(
             guard.metrics.encoder_buffer_ms.store(guard.buffer.buffered_ms() as u64, Ordering::Relaxed);
             let frame = guard.buffer.pop();
             if let Some(frame) = frame {
+                live_empty_since = None;
                 // Diagnostic: log PCM sample energy for first few frames
                 static DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let diag = DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1518,6 +1523,22 @@ async fn run_streamer(
                     }
                 }
             } else {
+                // With a dedicated sender thread, `guard.buffer` can briefly
+                // empty between capture callbacks (e.g. 10 ms WASAPI periods
+                // vs 7.98 ms packets) while `sender_tx` still holds queued
+                // packets or `sender_thread` is still pacing out the packet it
+                // just popped. Wait briefly for the next capture frame instead
+                // of declaring a false underrun and stalling in Buffering.
+                if guard.live_decoder.is_some() && has_sender_thread {
+                    let downstream_busy = sender_tx.as_ref().is_some_and(|tx| !tx.is_empty());
+                    let empty_at = *live_empty_since.get_or_insert_with(Instant::now);
+                    if downstream_busy || empty_at.elapsed() < frame_duration {
+                        drop(guard);
+                        sleep(Duration::from_millis(2)).await;
+                        continue;
+                    }
+                }
+                live_empty_since = None;
                 let count = underrun_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 guard.metrics.underruns.fetch_add(1, Ordering::Relaxed);
                 if count <= 5 || count % 50 == 0 {
@@ -1911,6 +1932,75 @@ mod live_transport_regressions {
             "stale frames in Buffering caused a false resume -> extra underrun"
         );
         streamer.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ten_ms_capture_cadence_does_not_trigger_false_underruns_while_sender_queue_is_fed() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut rtp = RtpSender::new(receiver.local_addr().unwrap(), 42);
+        rtp.bind(0).unwrap();
+        let options = crate::LiveStreamOptions::low_latency();
+        let (sender, decoder) = LiveAudioDecoder::create_pair_with_max_age(
+            44_100,
+            2,
+            7,
+            options.max_age,
+        );
+        // Prime initial 4 frames (>= 24 ms startup_ms).
+        for _ in 0..4 {
+            assert!(sender.try_send(crate::LivePcmFrame {
+                samples: vec![1; 704],
+                channels: 2,
+                sample_rate: 44_100,
+            }));
+        }
+
+        let mut streamer = AudioStreamer::new(StreamConfig::default());
+        streamer.set_rtp_sender(rtp).await;
+        streamer.start_live_with_options(decoder, options).await.unwrap();
+
+        // Feed at a 10 ms WASAPI-like cadence (~441 frames/10ms => 1 chunk of
+        // 352 frames per tick, with a 2nd chunk whenever accumulated residual
+        // reaches 352 frames) on a dedicated thread using spin_sleep so the
+        // simulated capture cadence is accurate even without timeBeginPeriod(1).
+        let producer_sender = sender.clone();
+        let producer = std::thread::spawn(move || {
+            let sleeper = spin_sleep::SpinSleeper::default();
+            let mut residual_frames = 0usize;
+            let start = std::time::Instant::now();
+            for tick in 1..=32u64 {
+                let target = start + Duration::from_millis(tick * 10);
+                if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
+                    sleeper.sleep(wait);
+                }
+                residual_frames += 441;
+                while residual_frames >= 352 {
+                    residual_frames -= 352;
+                    let _ = producer_sender.try_send(crate::LivePcmFrame {
+                        samples: vec![1; 704],
+                        channels: 2,
+                        sample_rate: 44_100,
+                    });
+                }
+            }
+        });
+        tokio::task::spawn_blocking(move || producer.join().unwrap())
+            .await
+            .unwrap();
+
+        let stats = sender.diagnostics();
+        streamer.stop().await.unwrap();
+        assert!(
+            stats.packets_sent >= 30,
+            "expected steady streaming, got only {} packets",
+            stats.packets_sent
+        );
+        assert_eq!(
+            stats.underruns, 0,
+            "10 ms capture cadence triggered false underruns while sender_tx was still fed"
+        );
+        assert_eq!(stats.stale_drops, 0);
     }
 }
 
